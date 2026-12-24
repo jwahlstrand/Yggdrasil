@@ -6,12 +6,15 @@ const YGGDRASIL_DIR = "../.."
 include(joinpath(YGGDRASIL_DIR, "platforms", "macos_sdks.jl"))
 
 name = "GTK4"
-version = v"4.22.5"
+version = v"4.24.2"
 
 # Collection of sources required to build GTK
 sources = [
     ArchiveSource("https://download.gnome.org/sources/gtk/$(version.major).$(version.minor)/gtk-$(version).tar.xz",
-                  "7fd725deb2cb3f8dc218ad862c5056ff8548f49d3b0e4081796e444c22d19686"),
+                  "05561abc25d1b1400136bf79ab68830cb4b053d1922ae97e551b3f19755bf3cb"),
+    # The revision requested by GTK's subprojects/DirectX-Headers.wrap, used on Windows only
+    GitSource("https://github.com/microsoft/DirectX-Headers.git",
+              "c0f2af8af649833910786f38eb79cc333c77b1a6"; unpack_target="directx"), # tag v1.611.0
     DirectorySource("./bundled"),
 ]
 
@@ -20,7 +23,6 @@ script = raw"""
 cd $WORKSPACE/srcdir/gtk*
 
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/gdkdmabuf-memfd-seals.patch
-atomic_patch -p1 ${WORKSPACE}/srcdir/patches/roaring-freebsd-bswap.patch
 atomic_patch -p1 ${WORKSPACE}/srcdir/patches/gdkpng-freebsd-setjmp.patch
 
 # We need to run some commands with a native Glib
@@ -76,9 +78,20 @@ if [[ "${target}" == *-apple-* ]]; then
     fi
 elif [[ "${target}" == *-freebsd* ]]; then
     FLAGS+=(-Dwayland-backend=false)
+    # On FreeBSD, meson-built dependencies (e.g. Pango_jll, HarfBuzz_jll) ship their pkg-config files in libdata/pkgconfig
+    export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+${PKG_CONFIG_PATH}:}${prefix}/libdata/pkgconfig"
 fi
 
 cd $WORKSPACE/srcdir/gtk*
+
+if [[ "${target}" == *-mingw* ]]; then
+    # Meson uses this directory instead of cloning the subproject
+    cp -r ${WORKSPACE}/srcdir/directx/DirectX-Headers subprojects/DirectX-Headers-1.0
+    FLAGS+=(--wrap-mode=nodownload)
+elif [[ "${target}" != *-freebsd* ]]; then
+    # Fail when a dependency is not found, instead of building a bundled copy that would be installed along with GTK
+    FLAGS+=(--wrap-mode=nofallback)
+fi
 
 meson setup builddir \
     --buildtype=release \
@@ -92,7 +105,17 @@ meson setup builddir \
     -Dbuild-testsuite=false \
     "${FLAGS[@]}"
 meson compile -C builddir
-meson install -C builddir
+INSTALL_FLAGS=()
+if [[ "${target}" == *-mingw* ]]; then
+    # The bundled DirectX-Headers subproject is only needed at build time (headers and a static library);
+    # DirectX_Headers_jll cannot be used because its headers are too new for the mingw-w64 `rpcndr.h`.
+    INSTALL_FLAGS+=(--skip-subprojects DirectX-Headers)
+elif [[ "${target}" == *-freebsd* ]]; then
+    # Libglvnd_jll has no pkg-config files on FreeBSD, so Libepoxy_jll's `epoxy.pc` is unusable and meson builds
+    # the libepoxy subproject. Don't install it: it has the same soname as the library in Libepoxy_jll.
+    INSTALL_FLAGS+=(--skip-subprojects libepoxy)
+fi
+meson install -C builddir "${INSTALL_FLAGS[@]}"
 
 install_license COPYING
 
@@ -110,10 +133,9 @@ sources, script = require_macos_sdk("10.15", sources, script)
 # platforms are passed in on the command line
 platforms = supported_platforms()
 
-# There is a linker error:
-# The symbol `g_libintl_bindtextdomain`, required by `gdk_pixbuf_jll`, is not defined.
-# This should probably be defined by `Glib_jll`. I don't know exactly what is going on.
-# In particular, I don't understand where the `g_` prefix is coming from.
+# On aarch64-unknown-freebsd, gdk_pixbuf_jll's libgdk_pixbuf-2.0.so has undefined references
+# to `g_libintl_bindtextdomain` and `g_libintl_bind_textdomain_codeset` (glib's proxy-libintl
+# names), so linking GTK fails.
 filter!(p -> !(Sys.isfreebsd(p) && arch(p) == "aarch64"), platforms)
 
 # The products that we will ensure are always built
@@ -138,15 +160,15 @@ dependencies = [
     Dependency("FreeType2_jll"; compat="2.13.4"),
     Dependency("FriBidi_jll"),
     Dependency("GettextRuntime_jll"; compat="0.22.4"),
-    Dependency("Glib_jll"; compat="2.84.3"),
+    Dependency("Glib_jll"; compat="2.90.2"),
     Dependency("Graphene_jll"; compat="1.10.8"),
     Dependency("HarfBuzz_jll"),
     Dependency("Libepoxy_jll"; compat="1.5.11"),
     Dependency("Libtiff_jll"; compat="4.7.1"),
     Dependency("PCRE2_jll"; compat="10.42"),
-    Dependency("Pango_jll"; compat="1.56.3"),
+    Dependency("Pango_jll"; compat="1.58.3"),
     Dependency("Wayland_jll"; compat="1.24.0", platforms=x11_platforms),
-    Dependency("Wayland_protocols_jll"; compat="1.44", platforms=x11_platforms),
+    Dependency("Wayland_protocols_jll"; compat="1.50", platforms=x11_platforms),
     Dependency("Xorg_libX11_jll"; platforms=x11_platforms),
     Dependency("Xorg_libXcursor_jll"; platforms=x11_platforms),
     Dependency("Xorg_libXdamage_jll"; platforms=x11_platforms),
@@ -164,5 +186,6 @@ dependencies = [
 # Build the tarballs, and possibly a `build.jl` as well.
 # We need at least GCC 8 to support `__VA_OPT__`
 # We need at least GCC 9 to avoid linker problems on x86_64-linux-musl
+# We need at least GCC 11 because libLerc (via Libtiff_jll) requires GLIBCXX_3.4.29
 build_tarballs(ARGS, name, version, sources, script, platforms, products, dependencies;
-               clang_use_lld=false, julia_compat="1.6", preferred_gcc_version=v"9")
+               clang_use_lld=false, julia_compat="1.10", preferred_gcc_version=v"11")
